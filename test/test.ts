@@ -24,7 +24,7 @@ import RabbitMQ from '../src';
 import { config } from 'dotenv';
 import { EventEmitter } from 'events';
 
-config();
+config({ quiet: true });
 
 type SamplePayload = {
     value1: boolean;

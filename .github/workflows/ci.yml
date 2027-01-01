@@ -9,60 +9,138 @@ on:
     - cron: '30 3 * * 1,6'
 
 jobs:
-  build:
-    environment: development
-    runs-on: ${{ matrix.os }}
+  build-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-        node: ['22', '24']
-    name: ${{ matrix.os }} - Node ${{ matrix.node }} Test
+        node: ['24', '26']
+    name: ubuntu-latest - Node ${{ matrix.node }} Test
+    services:
+      rabbitmq:
+        image: rabbitmq:4-management
+        # RabbitMQ's built-in 'guest' user may only connect from loopback, which
+        # a mapped service-container port is not, so provision a dedicated user.
+        env:
+          RABBITMQ_DEFAULT_USER: test
+          RABBITMQ_DEFAULT_PASS: test
+          RABBITMQ_DEFAULT_VHOST: /
+        ports:
+          - 5672:5672
+        options: >-
+          --health-cmd "rabbitmq-diagnostics -q ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
     steps:
-    - uses: actions/checkout@v4
-    - uses: actions/setup-node@v4
-      name: Set up Node (NPM Cache)
+    - uses: actions/checkout@v5
+    - uses: actions/setup-node@v5
+      name: Set up Node
       with:
         node-version: ${{ matrix.node }}
-        cache: npm
-        cache-dependency-path: package-lock.json
-      if: hashFiles('package-lock.json') != ''
-    - uses: actions/setup-node@v4
+        package-manager-cache: false
+    - name: Enable Corepack
+      run: npm install -g corepack --force && corepack enable
+    - uses: actions/setup-node@v5
       name: Set up Node (Yarn Cache)
       with:
         node-version: ${{ matrix.node }}
         cache: yarn
-        cache-dependency-path: yarn.lock
-      if: hashFiles('yarn.lock') != ''
-    - name: Install Yarn
-      run: npm install -g yarn
     - name: Install Dependencies
-      run: yarn
-    - name: Run Unit Tests
+      run: yarn install --immutable
+    - name: Execute Unit Tests
       env:
-        MQ_HOST: ${{ secrets.MQ_HOST }}
-        MQ_USER: ${{ secrets.MQ_USER }}
-        MQ_VHOST: ${{ secrets.MQ_VHOST }}
-        MQ_PASSWORD: ${{ secrets.MQ_PASSWORD }}
-        MQ_TEST_QUEUE: ${{ matrix.os }}-${{ matrix.node }}-${{ github.sha }}
+        MQ_HOST: 127.0.0.1
+        MQ_PORT: '5672'
+        MQ_USER: test
+        MQ_PASSWORD: test
+        MQ_VHOST: /
+        MQ_TEST_QUEUE: ubuntu-${{ matrix.node }}-${{ github.sha }}
       run: yarn test
 
+  build-other:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest]
+        node: ['24', '26']
+    name: ${{ matrix.os }} - Node ${{ matrix.node }} Build
+    steps:
+    - uses: actions/checkout@v5
+    - uses: actions/setup-node@v5
+      name: Set up Node
+      with:
+        node-version: ${{ matrix.node }}
+        package-manager-cache: false
+    - name: Enable Corepack
+      run: npm install -g corepack --force && corepack enable
+    - uses: actions/setup-node@v5
+      name: Set up Node (Yarn Cache)
+      with:
+        node-version: ${{ matrix.node }}
+        cache: yarn
+    - name: Install Dependencies
+      run: yarn install --immutable
+    # Linux service containers are not available on Windows/macOS runners, so
+    # the broker-dependent unit tests run only in build-linux. Here we verify
+    # the package still lints, typechecks and builds cross-platform.
+    - name: Lint and Typecheck
+      run: yarn test:style && yarn test:typecheck
+
+  build-macos:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    # macOS-hosted runners frequently fail to allocate; keep them for coverage
+    # in a separate job that never gates publish or fails the overall run.
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['24', '26']
+    name: macos-latest - Node ${{ matrix.node }} Build
+    steps:
+    - uses: actions/checkout@v5
+    - uses: actions/setup-node@v5
+      name: Set up Node
+      with:
+        node-version: ${{ matrix.node }}
+        package-manager-cache: false
+    - name: Enable Corepack
+      run: npm install -g corepack --force && corepack enable
+    - uses: actions/setup-node@v5
+      name: Set up Node (Yarn Cache)
+      with:
+        node-version: ${{ matrix.node }}
+        cache: yarn
+    - name: Install Dependencies
+      run: yarn install --immutable
+    # Linux service containers are not available on Windows/macOS runners, so
+    # the broker-dependent unit tests run only in build-linux. Here we verify
+    # the package still lints, typechecks and builds cross-platform.
+    - name: Lint and Typecheck
+      run: yarn test:style && yarn test:typecheck
+
   publish:
-    needs: build
+    needs: [build-linux, build-other]
     if: github.event_name == 'release'
     runs-on: ubuntu-latest
     permissions:
       contents: read
       id-token: write
     steps:
-    - uses: actions/checkout@v4
-    - uses: actions/setup-node@v4
+    - uses: actions/checkout@v5
+    - uses: actions/setup-node@v5
       with:
-        node-version: '22.22.1'  # Pin to avoid 22.22.2 npm self-upgrade bug (nodejs/node#62425)
+        node-version: '24'
+        package-manager-cache: false
+    - name: Enable Corepack
+      run: npm install -g corepack --force && corepack enable
     - name: Update npm for OIDC support
       run: npm install -g npm@latest
-    - name: Install Yarn
-      run: npm install -g yarn
     - name: Install Dependencies
-      run: yarn
+      run: yarn install --immutable
     - name: Publish to NPM
       run: npm publish --access public --provenance
